@@ -94,47 +94,6 @@ def doShrink(pixels, width, height, param):
     new_height = height // factor
     is_rgb = isinstance(pixels[0], tuple)
     
-    # Interpolation par Moyenne de bloc (Block Averaging)
-    # On calcule la moyenne de tous les pixels dans le bloc factor x factor
-    for y in range(new_height):
-        for x in range(new_width):
-            
-            if is_rgb:
-                sum_r, sum_g, sum_b = 0, 0, 0
-                count = 0
-                for dy in range(factor):
-                    for dx in range(factor):
-                        old_y = (y * factor) + dy
-                        old_x = (x * factor) + dx
-                        pixel = pixels[old_y * width + old_x]
-                        sum_r += pixel[0]
-                        sum_g += pixel[1]
-                        sum_b += pixel[2]
-                        count += 1
-                result.append((int(sum_r/count), int(sum_g/count), int(sum_b/count)))
-            else:
-                sum_v = 0
-                count = 0
-                for dy in range(factor):
-                    for dx in range(factor):
-                        old_y = (y * factor) + dy
-                        old_x = (x * factor) + dx
-                        sum_v += pixels[old_y * width + old_x]
-                        count += 1
-                result.append(int(sum_v/count))
-                
-    return result, new_width, new_height
-
-def doShrink(pixels, width, height, param):
-    factor = int(param)
-    if factor <= 0:
-        raise ValueError("Shrink factor must be greater than 0!")
-        
-    result = []
-    new_width = width // factor
-    new_height = height // factor
-    is_rgb = isinstance(pixels[0], tuple)
-    
     # Block Averaging Interpolation
     # Calculate the average of all pixels within the factor x factor block
     for y in range(new_height):
@@ -953,7 +912,7 @@ def doRobertsII(pixels, width, height):
     return result
 
 def printHelp():
-    print("""
+    print(r"""
 Image Processing Application
 
 Usage:
