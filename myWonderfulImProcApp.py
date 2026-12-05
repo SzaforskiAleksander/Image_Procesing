@@ -987,46 +987,312 @@ def doMorphM1(pixels, width, height, mode, variant_idx, offsets_param=None):
     return unpack_from_bitrows(res_bits, width, height, mode)
 
 
+## R1
+def _parse_seeds(seeds_param, width, height):
+    """
+    Parse flexible seed specification:
+      - 'auto'          : full-image automatic seeding (every unvisited pixel starts a region)
+      - 'grid:STEP'     : uniform grid of seeds spaced by STEP pixels (e.g., 'grid:32')
+      - 'x,y' or 'x1,y1;x2,y2;...' : manual seed coordinates
+    Returns (seed_list, auto_full_image).
+    """
+    spec = str(seeds_param).strip().lower()
+    if spec == "auto":
+        return [], True
+
+    if spec.startswith("grid:"):
+        step = int(spec.split(":", 1)[1])
+        if step <= 0:
+            raise ValueError("Grid step must be a positive integer.")
+        seeds = []
+        offset = step // 2
+        for y in range(offset, height, step):
+            for x in range(offset, width, step):
+                seeds.append((x, y))
+        if not seeds:
+            seeds.append((width // 2, height // 2))
+        return seeds, False
+
+    seeds = []
+    for pair in spec.split(";"):
+        pair = pair.strip()
+        if not pair:
+            continue
+        parts = pair.split(",")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid seed format '{pair}'. Expected 'x,y' or 'x1,y1;x2,y2'.")
+        sx, sy = int(parts[0]), int(parts[1])
+        if not (0 <= sx < width and 0 <= sy < height):
+            raise ValueError(f"Seed ({sx}, {sy}) is out of image bounds ({width}x{height}).")
+        seeds.append((sx, sy))
+
+    if not seeds:
+        raise ValueError("At least one seed must be provided (or use 'auto' / 'grid:STEP').")
+    return seeds, False
+
+
+# (R1) Image Segmentation: Region Growing & Merging
+def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seeds_param="auto", merge_param="0", criterion="mean"):
+    threshold = float(threshold_param)
+    if threshold < 0:
+        raise ValueError("Segmentation threshold must be non-negative.")
+
+    connectivity = int(conn_param)
+    if connectivity not in (4, 8):
+        raise ValueError("Connectivity must be 4 or 8.")
+
+    merge_threshold = float(merge_param)
+    if merge_threshold < 0:
+        raise ValueError("Merge threshold must be non-negative.")
+
+    criterion = str(criterion).strip().lower()
+    if criterion not in ("mean", "seed", "neighbor"):
+        raise ValueError("Criterion must be one of: 'mean', 'seed', 'neighbor'.")
+
+    seeds, auto_full = _parse_seeds(seeds_param, width, height)
+    is_rgb = isinstance(pixels[0], tuple)
+    total_pixels = width * height
+
+    # Compact 32-bit signed integer array (-1 = unassigned) to minimize memory footprint
+    labels = array('i', [-1]) * total_pixels
+
+    thresh_sq = threshold * threshold
+    merge_thresh_sq = merge_threshold * merge_threshold
+
+    if connectivity == 4:
+        neighbors = ((-1, 0), (1, 0), (0, -1), (0, 1))
+    else:
+        neighbors = (
+            (-1, 0), (1, 0), (0, -1), (0, 1),
+            (-1, -1), (1, -1), (-1, 1), (1, 1),
+        )
+
+    reg_counts = []
+    if is_rgb:
+        reg_sum_r = []
+        reg_sum_g = []
+        reg_sum_b = []
+    else:
+        reg_sums = []
+
+    def grow_from_seed(sx, sy, region_id):
+        seed_idx = sy * width + sx
+        if labels[seed_idx] != -1:
+            return False
+
+        labels[seed_idx] = region_id
+        seed_val = pixels[seed_idx]
+        count = 1
+
+        if is_rgb:
+            sr, sg, sb = float(seed_val[0]), float(seed_val[1]), float(seed_val[2])
+        else:
+            sv = float(seed_val)
+
+        queue = deque([(sx, sy)])
+
+        while queue:
+            cx, cy = queue.popleft()
+            curr_val = pixels[cy * width + cx]
+
+            if criterion == "mean":
+                if is_rgb:
+                    ref_r = sr / count
+                    ref_g = sg / count
+                    ref_b = sb / count
+                else:
+                    ref_v = sv / count
+            elif criterion == "seed":
+                if is_rgb:
+                    ref_r, ref_g, ref_b = seed_val[0], seed_val[1], seed_val[2]
+                else:
+                    ref_v = seed_val
+            else:
+                if is_rgb:
+                    ref_r, ref_g, ref_b = curr_val[0], curr_val[1], curr_val[2]
+                else:
+                    ref_v = curr_val
+
+            for dx, dy in neighbors:
+                nx = cx + dx
+                ny = cy + dy
+                if 0 <= nx < width and 0 <= ny < height:
+                    n_idx = ny * width + nx
+                    if labels[n_idx] != -1:
+                        continue
+
+                    cand = pixels[n_idx]
+                    if is_rgb:
+                        dr = cand[0] - ref_r
+                        dg = cand[1] - ref_g
+                        db = cand[2] - ref_b
+                        if (dr * dr + dg * dg + db * db) <= thresh_sq:
+                            labels[n_idx] = region_id
+                            sr += cand[0]
+                            sg += cand[1]
+                            sb += cand[2]
+                            count += 1
+                            queue.append((nx, ny))
+                    else:
+                        if abs(cand - ref_v) <= threshold:
+                            labels[n_idx] = region_id
+                            sv += cand
+                            count += 1
+                            queue.append((nx, ny))
+
+        reg_counts.append(count)
+        if is_rgb:
+            reg_sum_r.append(sr)
+            reg_sum_g.append(sg)
+            reg_sum_b.append(sb)
+        else:
+            reg_sums.append(sv)
+        return True
+
+    # STAGE 1: Region growing from seed regions
+    next_region_id = 0
+    if auto_full:
+        for y in range(height):
+            row_off = y * width
+            for x in range(width):
+                if labels[row_off + x] == -1:
+                    if grow_from_seed(x, y, next_region_id):
+                        next_region_id += 1
+    else:
+        for sx, sy in seeds:
+            if grow_from_seed(sx, sy, next_region_id):
+                next_region_id += 1
+
+    # STAGE 2: Post-growing region merging via Union-Find (if merge_threshold > 0)
+    num_regions = next_region_id
+    parent = array('i', range(num_regions))
+
+    def find_root(r):
+        while parent[r] != r:
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        return r
+
+    if num_regions > 1 and merge_threshold > 0:
+        adj_pairs = set()
+        for y in range(height):
+            row_off = y * width
+            for x in range(width):
+                r1 = labels[row_off + x]
+                if r1 == -1:
+                    continue
+                if x + 1 < width:
+                    r2 = labels[row_off + x + 1]
+                    if r2 != -1 and r1 != r2:
+                        adj_pairs.add((r1, r2) if r1 < r2 else (r2, r1))
+                if y + 1 < height:
+                    next_off = row_off + width
+                    r2 = labels[next_off + x]
+                    if r2 != -1 and r1 != r2:
+                        adj_pairs.add((r1, r2) if r1 < r2 else (r2, r1))
+                    if connectivity == 8:
+                        if x + 1 < width:
+                            r2 = labels[next_off + x + 1]
+                            if r2 != -1 and r1 != r2:
+                                adj_pairs.add((r1, r2) if r1 < r2 else (r2, r1))
+                        if x - 1 >= 0:
+                            r2 = labels[next_off + x - 1]
+                            if r2 != -1 and r1 != r2:
+                                adj_pairs.add((r1, r2) if r1 < r2 else (r2, r1))
+
+        for r1, r2 in adj_pairs:
+            root1 = find_root(r1)
+            root2 = find_root(r2)
+            if root1 == root2:
+                continue
+
+            c1, c2 = reg_counts[root1], reg_counts[root2]
+            if is_rgb:
+                dr = (reg_sum_r[root1] / c1) - (reg_sum_r[root2] / c2)
+                dg = (reg_sum_g[root1] / c1) - (reg_sum_g[root2] / c2)
+                db = (reg_sum_b[root1] / c1) - (reg_sum_b[root2] / c2)
+                should_merge = (dr * dr + dg * dg + db * db) <= merge_thresh_sq
+            else:
+                should_merge = abs((reg_sums[root1] / c1) - (reg_sums[root2] / c2)) <= merge_threshold
+
+            if should_merge:
+                if c1 < c2:
+                    root1, root2 = root2, root1
+                parent[root2] = root1
+                reg_counts[root1] += reg_counts[root2]
+                if is_rgb:
+                    reg_sum_r[root1] += reg_sum_r[root2]
+                    reg_sum_g[root1] += reg_sum_g[root2]
+                    reg_sum_b[root1] += reg_sum_b[root2]
+                else:
+                    reg_sums[root1] += reg_sums[root2]
+
+    # Render each segmented region with its average color/intensity (unassigned pixels remain black)
+    region_output = {}
+    unique_roots = set()
+    for r in range(num_regions):
+        root = find_root(r)
+        unique_roots.add(root)
+        if root not in region_output:
+            cnt = reg_counts[root]
+            if is_rgb:
+                region_output[root] = (
+                    max(0, min(255, int(round(reg_sum_r[root] / cnt)))),
+                    max(0, min(255, int(round(reg_sum_g[root] / cnt)))),
+                    max(0, min(255, int(round(reg_sum_b[root] / cnt)))),
+                )
+            else:
+                region_output[root] = max(0, min(255, int(round(reg_sums[root] / cnt))))
+
+    bg_val = (0, 0, 0) if is_rgb else 0
+    result = [bg_val if lbl == -1 else region_output[find_root(lbl)] for lbl in labels]
+
+    print(
+        f"[R1 REGROW] Seeds: {seeds_param} | Conn: {connectivity} | "
+        f"Regions: {num_regions} -> Merged: {len(unique_roots)}"
+    )
+    return result
+
 def printHelp():
-    print(r"""
+    print("""
 Image Processing Application
 
 Usage:
-    python myWonderfulImProcApp_3.py --brightness VALUE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --contrast VALUE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --negative images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --hflip images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --vflip images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --dflip images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --shrink VALUE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --enlarge VALUE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --min WINDOW_SIZE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --max WINDOW_SIZE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --adaptive SMAX images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --mse images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp_3.py --pmse images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp_3.py --snr images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp_3.py --psnr images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp_3.py --md images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp_3.py --histogram images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --hexponent GMIN GMAX images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --cmean images_input\input.bmp
-    python myWonderfulImProcApp_3.py --cvariance images_input\input.bmp
-    python myWonderfulImProcApp_3.py --cstdev images_input\input.bmp
-    python myWonderfulImProcApp_3.py --cvarcoi images_input\input.bmp
-    python myWonderfulImProcApp_3.py --casyco images_input\input.bmp
-    python myWonderfulImProcApp_3.py --cflaco images_input\input.bmp
-    python myWonderfulImProcApp_3.py --cvarcoii images_input\input.bmp
-    python myWonderfulImProcApp_3.py --centropy images_input\input.bmp
-    python myWonderfulImProcApp_3.py --slaplace images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --orobertsii images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --dilate OFFSETS images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --erode OFFSETS images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --open OFFSETS images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --close OFFSETS images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --hmt HMT_OFFSETS images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --morphm1 OP [OFFSETS] images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp_3.py --regrow THRESHOLD [CONN] [SEEDS] [MERGE_THRESH] images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --brightness VALUE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --contrast VALUE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --negative images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --hflip images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --vflip images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --dflip images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --shrink VALUE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --enlarge VALUE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --min WINDOW_SIZE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --max WINDOW_SIZE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --adaptive SMAX images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --mse images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp.py --pmse images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp.py --snr images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp.py --psnr images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp.py --md images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp.py --histogram images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --hexponent GMIN GMAX images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --cmean images_input\input.bmp
+    python myWonderfulImProcApp.py --cvariance images_input\input.bmp
+    python myWonderfulImProcApp.py --cstdev images_input\input.bmp
+    python myWonderfulImProcApp.py --cvarcoi images_input\input.bmp
+    python myWonderfulImProcApp.py --casyco images_input\input.bmp
+    python myWonderfulImProcApp.py --cflaco images_input\input.bmp
+    python myWonderfulImProcApp.py --cvarcoii images_input\input.bmp
+    python myWonderfulImProcApp.py --centropy images_input\input.bmp
+    python myWonderfulImProcApp.py --slaplace images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --orobertsii images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --dilate OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --erode OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --open OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --close OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --hmt HMT_OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --morphm1 OP [OFFSETS] images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp.py --regrow THRESHOLD [CONN] [SEEDS] [MERGE_THRESH] images_input\input.bmp images_output\output.bmp
 
 Commands:
     --brightness VALUE      : Modify brightness by adding VALUE to each pixel channel.
@@ -1112,6 +1378,7 @@ def main():
             print("Usage: --morphm1 OP [OFFSETS] input.bmp output.bmp")
             return
 
+    # --- R1 PART: CLI argument parsing for --regrow ---
     elif command == "--regrow":
         if len(sys.argv) == 5:
             param = (sys.argv[2], "8", "auto", "0")
@@ -1265,6 +1532,10 @@ def main():
             pixels = doHMT(pixels, width, height, mode, param)
         elif command == "--morphm1":
             pixels = doMorphM1(pixels, width, height, mode, param[0], param[1])
+        # --- R1 PART: Execute region growing segmentation ---
+        elif command == "--regrow":
+            pixels = doRegionGrowing(pixels, width, height, param[0], param[1], param[2], param[3])
+        elapsed = time.perf_counter() - t_start
 
 
         result_img = Image.new(mode, (width, height))
