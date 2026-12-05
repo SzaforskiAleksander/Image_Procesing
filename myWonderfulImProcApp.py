@@ -1,5 +1,9 @@
 import sys
 import math
+import colorsys
+import time
+from array import array
+from collections import deque
 from PIL import Image
 
 ######################
@@ -11,9 +15,6 @@ def doBrightness(pixels, param):
     result = []
     for pixel in pixels:
         if isinstance(pixel, tuple):
-            # We use max(0, min(255, ...)) to clip the values.
-            # This prevents pixel values from exceeding 255 or dropping below 0, 
-            # which would cause image corruption or artifacts.
             new_pixel = tuple(max(0, min(255, int(channel + value))) for channel in pixel)
         else:
             new_pixel = max(0, min(255, int(pixel + value)))
@@ -27,8 +28,6 @@ def doContrast(pixels, param):
         raise ValueError("Contrast factor cannot be negative !")
     for pixel in pixels:
         if isinstance(pixel, tuple):
-            # We center the pixel value around 128 (middle gray) before applying the factor.
-            # This ensures that light colors get lighter and dark colors get darker symmetrically.
             new_pixel = tuple(max(0, min(255, int((channel - 128) * factor + 128))) for channel in pixel)
         else:
             new_pixel = max(0, min(255, int((pixel - 128) * factor + 128)))
@@ -48,10 +47,8 @@ def doNegative(pixels):
 def doHflip(pixels, width, height):
     result = []
     for y in range(height):
-        # Find the index of the last pixel in the current row
         row_end_index = (y * width) + width - 1
         for x in range(width):
-            # Walk backwards through the row
             pixel = pixels[row_end_index - x]
             result.append(pixel)
     return result
@@ -59,7 +56,6 @@ def doHflip(pixels, width, height):
 def doVflip(pixels, width, height):
     result = []
     for y in range(height):
-        # Map the current top row to the corresponding bottom row
         bottom_y = (height - 1) - y
         row_start_index = bottom_y * width
         for x in range(width):
@@ -67,17 +63,12 @@ def doVflip(pixels, width, height):
             result.append(pixel)
     return result
 
-
 def doDflip(pixels, width, height):
     result = []
     for y in range(height):
-        # Map to the corresponding bottom row
         bottom_y = (height - 1) - y
         for x in range(width):
-            # Map to the corresponding rightmost pixel
             right_x = (width - 1) - x
-
-            # Calculate the 1D index for the target pixel
             old_index = (bottom_y * width) + right_x
             result.append(pixels[old_index])
     return result
@@ -86,32 +77,82 @@ def doShrink(pixels, width, height, param):
     factor = int(param)
     if factor <= 0:
         raise ValueError("Shrink factor must be greater than 0!")
+        
     result = []
     new_width = width // factor
     new_height = height // factor
+    is_rgb = isinstance(pixels[0], tuple)
     
-    # Nearest neighbor interpolation: we skip pixels based on the factor
     for y in range(new_height):
         for x in range(new_width):
-            old_index = (y * factor * width) + (x * factor)
-            result.append(pixels[old_index])
+            if is_rgb:
+                sum_r, sum_g, sum_b = 0, 0, 0
+                count = 0
+                for dy in range(factor):
+                    for dx in range(factor):
+                        old_y = (y * factor) + dy
+                        old_x = (x * factor) + dx
+                        pixel = pixels[old_y * width + old_x]
+                        sum_r += pixel[0]
+                        sum_g += pixel[1]
+                        sum_b += pixel[2]
+                        count += 1
+                result.append((int(sum_r/count), int(sum_g/count), int(sum_b/count)))
+            else:
+                sum_v = 0
+                count = 0
+                for dy in range(factor):
+                    for dx in range(factor):
+                        old_y = (y * factor) + dy
+                        old_x = (x * factor) + dx
+                        sum_v += pixels[old_y * width + old_x]
+                        count += 1
+                result.append(int(sum_v/count))
+                
     return result, new_width, new_height
 
 def doEnlarge(pixels, width, height, param):
     factor = int(param)
     if factor <= 0:
         raise ValueError("Enlarge factor must be greater than 0!")
+        
     result = []
     new_width = width * factor
     new_height = height * factor
+    is_rgb = isinstance(pixels[0], tuple)
     
-    # Nearest neighbor interpolation: we duplicate pixels to fill the new space
     for y in range(new_height):
-        old_y = y // factor
         for x in range(new_width):
-            old_x = x // factor
-            old_index = (old_y * width) + old_x
-            result.append(pixels[old_index])
+            old_x = x / factor
+            old_y = y / factor
+            
+            x1 = int(old_x)
+            y1 = int(old_y)
+            x2 = min(x1 + 1, width - 1)
+            y2 = min(y1 + 1, height - 1)
+            
+            dx = old_x - x1
+            dy = old_y - y1
+            
+            p11 = pixels[y1 * width + x1]
+            p21 = pixels[y1 * width + x2]
+            p12 = pixels[y2 * width + x1]
+            p22 = pixels[y2 * width + x2]
+            
+            if is_rgb:
+                new_pixel = []
+                for c in range(3):
+                    top = p11[c] * (1 - dx) + p21[c] * dx
+                    bottom = p12[c] * (1 - dx) + p22[c] * dx
+                    val = top * (1 - dy) + bottom * dy
+                    new_pixel.append(int(val))
+                result.append(tuple(new_pixel))
+            else:
+                top = p11 * (1 - dx) + p21 * dx
+                bottom = p12 * (1 - dx) + p22 * dx
+                val = top * (1 - dy) + bottom * dy
+                result.append(int(val))
+                
     return result, new_width, new_height
 
 def doMin(pixels, width, height, param):
@@ -126,10 +167,6 @@ def doMin(pixels, width, height, param):
     for y in range(height):
         for x in range(width):
             window = []
-            
-            # Extract local window. 
-            # We use clamping (max(0, min(limit, val))) to handle image borders.
-            # If the window goes out of bounds, it replicates the edge pixel to prevent IndexError.
             for wy in range(y - offset, y + offset + 1):
                 cy = max(0, min(height - 1, wy))
                 for wx in range(x - offset, x + offset + 1):
@@ -158,8 +195,6 @@ def doMax(pixels, width, height, param):
     for y in range(height):
         for x in range(width):
             window = []
-            
-            # Border clamping logic applied here as well
             for wy in range(y - offset, y + offset + 1):
                 cy = max(0, min(height - 1, wy))
                 for wx in range(x - offset, x + offset + 1):
@@ -184,7 +219,6 @@ def doAdaptive(pixels, width, height, param):
     result = []
     is_rgb = isinstance(pixels[0], tuple)
     
-    # Internal function to process one coordinate
     def adaptive_process(x, y, channel_idx=None):
         window_size = 3
         
@@ -192,7 +226,6 @@ def doAdaptive(pixels, width, height, param):
             offset = window_size // 2
             window = []
             
-            # Border clamping to extract window
             for wy in range(y - offset, y + offset + 1):
                 cy = max(0, min(height - 1, wy))
                 for wx in range(x - offset, x + offset + 1):
@@ -212,37 +245,29 @@ def doAdaptive(pixels, width, height, param):
             pixel_val = pixels[y * width + x]
             z_xy = pixel_val[channel_idx] if channel_idx is not None else pixel_val
             
-            # STAGE A: Check if the median itself is an impulse noise
             A1 = z_med - z_min
             A2 = z_med - z_max
             
             if A1 > 0 and A2 < 0:
-                # STAGE B: The median is good. Now check if the center pixel is noise
                 B1 = z_xy - z_min
                 B2 = z_xy - z_max
                 if B1 > 0 and B2 < 0:
-                    # The pixel is not noise
-                    # We return the ORIGINAL pixel to preserve image sharpness
                     return z_xy
                 else:
-                    # The pixel is noise. Replace it with median
                     return z_med
             else:
-                # The median is noise, increase window size and try again
                 window_size += 2
                 
-        # If maximum window size is reached, return the original value
         pixel_val = pixels[y * width + x]
         return pixel_val[channel_idx] if channel_idx is not None else pixel_val
 
     for y in range(height):
         for x in range(width):
             if is_rgb:
-                # Process each color channel independently
                 new_pixel = (
-                    adaptive_process(x, y, 0), # Red
-                    adaptive_process(x, y, 1), # Green
-                    adaptive_process(x, y, 2)  # Blue
+                    adaptive_process(x, y, 0),
+                    adaptive_process(x, y, 1),
+                    adaptive_process(x, y, 2)
                 )
                 result.append(new_pixel)
             else:
@@ -251,145 +276,968 @@ def doAdaptive(pixels, width, height, param):
     return result
 
 def doMSE(pixels1, pixels2):
-    # Flatten pixels if they are RGB tuples
-    if isinstance(pixels1[0], tuple):
-        vals1 = [c for p in pixels1 for c in p] # Example: [(R1,G1,B1), (R2,G2,B2)] -> [R1,G1,B1,R2,G2,B2]
-        vals2 = [c for p in pixels2 for c in p]
-    else:
-        vals1 = pixels1
-        vals2 = pixels2
-        
-    if len(vals1) != len(vals2):
+    if len(pixels1) != len(pixels2):
         raise ValueError("Images must have the exact same dimensions for comparison.")
         
-    MN = len(vals1)
-    sse = sum((v1 - v2) ** 2 for v1, v2 in zip(vals1, vals2)) # Example: sum((R1-R2)^2 + (G1-G2)^2 + (B1-B2)^2 + ...)
+    MN = len(pixels1)
     
-    return sse / MN
+    if isinstance(pixels1[0], tuple):
+        mse_r = sum((p1[0] - p2[0]) ** 2 for p1, p2 in zip(pixels1, pixels2)) / MN
+        mse_g = sum((p1[1] - p2[1]) ** 2 for p1, p2 in zip(pixels1, pixels2)) / MN
+        mse_b = sum((p1[2] - p2[2]) ** 2 for p1, p2 in zip(pixels1, pixels2)) / MN
+        return (mse_r, mse_g, mse_b)
+    else:
+        mse = sum((v1 - v2) ** 2 for v1, v2 in zip(pixels1, pixels2)) / MN
+        return mse
 
 def doPMSE(pixels1, pixels2):
-    if isinstance(pixels1[0], tuple):
-        vals1 = [c for p in pixels1 for c in p]
-        vals2 = [c for p in pixels2 for c in p]
-    else:
-        vals1 = pixels1
-        vals2 = pixels2
-        
-    if len(vals1) != len(vals2):
+    if len(pixels1) != len(pixels2):
         raise ValueError("Images must have the exact same dimensions for comparison.")
         
-    MN = len(vals1)
-    sse = sum((v1 - v2) ** 2 for v1, v2 in zip(vals1, vals2))
-    max_f = max(vals1)
+    MN = len(pixels1)
     
-    # Guard against division by zero if the image is completely black
-    if max_f == 0:
-        return float('inf')
+    if isinstance(pixels1[0], tuple):
+        sse_r = sum((p1[0] - p2[0]) ** 2 for p1, p2 in zip(pixels1, pixels2))
+        sse_g = sum((p1[1] - p2[1]) ** 2 for p1, p2 in zip(pixels1, pixels2))
+        sse_b = sum((p1[2] - p2[2]) ** 2 for p1, p2 in zip(pixels1, pixels2))
         
-    mse = sse / MN
-    pmse = mse / (max_f ** 2)
-    return pmse
+        max_r = max(p[0] for p in pixels1)
+        max_g = max(p[1] for p in pixels1)
+        max_b = max(p[2] for p in pixels1)
+        
+        pmse_r = (sse_r / MN) / (max_r ** 2) if max_r != 0 else float('inf')
+        pmse_g = (sse_g / MN) / (max_g ** 2) if max_g != 0 else float('inf')
+        pmse_b = (sse_b / MN) / (max_b ** 2) if max_b != 0 else float('inf')
+        
+        return (pmse_r, pmse_g, pmse_b)
+    else:
+        sse = sum((v1 - v2) ** 2 for v1, v2 in zip(pixels1, pixels2))
+        max_f = max(pixels1)
+        if max_f == 0:
+            return float('inf')
+        return (sse / MN) / (max_f ** 2)
 
 def doSNR(pixels1, pixels2):
-    if isinstance(pixels1[0], tuple):
-        vals1 = [c for p in pixels1 for c in p]
-        vals2 = [c for p in pixels2 for c in p]
-    else:
-        vals1 = pixels1
-        vals2 = pixels2
-        
-    if len(vals1) != len(vals2):
+    if len(pixels1) != len(pixels2):
         raise ValueError("Images must have the exact same dimensions for comparison.")
         
-    sse = sum((v1 - v2) ** 2 for v1, v2 in zip(vals1, vals2))
-    
-    # Guard against division by zero if both images are perfectly identical
-    if sse == 0:
-        return float('inf')
+    if isinstance(pixels1[0], tuple):
+        sse_r = sum((p1[0] - p2[0]) ** 2 for p1, p2 in zip(pixels1, pixels2))
+        sse_g = sum((p1[1] - p2[1]) ** 2 for p1, p2 in zip(pixels1, pixels2))
+        sse_b = sum((p1[2] - p2[2]) ** 2 for p1, p2 in zip(pixels1, pixels2))
         
-    sum_sq_f = sum(v ** 2 for v in vals1)
-    snr = 10 * math.log10(sum_sq_f / sse)
-    return snr
+        sum_sq_r = sum(p[0] ** 2 for p in pixels1)
+        sum_sq_g = sum(p[1] ** 2 for p in pixels1)
+        sum_sq_b = sum(p[2] ** 2 for p in pixels1)
+        
+        snr_r = 10 * math.log10(sum_sq_r / sse_r) if sse_r != 0 else float('inf')
+        snr_g = 10 * math.log10(sum_sq_g / sse_g) if sse_g != 0 else float('inf')
+        snr_b = 10 * math.log10(sum_sq_b / sse_b) if sse_b != 0 else float('inf')
+        
+        return (snr_r, snr_g, snr_b)
+    else:
+        sse = sum((v1 - v2) ** 2 for v1, v2 in zip(pixels1, pixels2))
+        if sse == 0:
+            return float('inf')
+        sum_sq = sum(v ** 2 for v in pixels1)
+        return 10 * math.log10(sum_sq / sse)
 
 def doPSNR(pixels1, pixels2):
-    if isinstance(pixels1[0], tuple):
-        vals1 = [c for p in pixels1 for c in p]
-        vals2 = [c for p in pixels2 for c in p]
-    else:
-        vals1 = pixels1
-        vals2 = pixels2
-        
-    if len(vals1) != len(vals2):
+    if len(pixels1) != len(pixels2):
         raise ValueError("Images must have the exact same dimensions for comparison.")
         
-    MN = len(vals1)
-    sse = sum((v1 - v2) ** 2 for v1, v2 in zip(vals1, vals2))
+    MN = len(pixels1)
     
-    # Guard against division by zero
-    if sse == 0:
-        return float('inf')
+    if isinstance(pixels1[0], tuple):
+        sse_r = sum((p1[0] - p2[0]) ** 2 for p1, p2 in zip(pixels1, pixels2))
+        sse_g = sum((p1[1] - p2[1]) ** 2 for p1, p2 in zip(pixels1, pixels2))
+        sse_b = sum((p1[2] - p2[2]) ** 2 for p1, p2 in zip(pixels1, pixels2))
         
-    max_f = max(vals1)
-    sum_max_sq = MN * (max_f ** 2)
-    psnr = 10 * math.log10(sum_max_sq / sse)
-    return psnr
+        max_r = max(p[0] for p in pixels1)
+        max_g = max(p[1] for p in pixels1)
+        max_b = max(p[2] for p in pixels1)
+        
+        psnr_r = 10 * math.log10((MN * (max_r ** 2)) / sse_r) if sse_r != 0 else float('inf')
+        psnr_g = 10 * math.log10((MN * (max_g ** 2)) / sse_g) if sse_g != 0 else float('inf')
+        psnr_b = 10 * math.log10((MN * (max_b ** 2)) / sse_b) if sse_b != 0 else float('inf')
+        
+        return (psnr_r, psnr_g, psnr_b)
+    else:
+        sse = sum((v1 - v2) ** 2 for v1, v2 in zip(pixels1, pixels2))
+        if sse == 0:
+            return float('inf')
+        max_f = max(pixels1)
+        return 10 * math.log10((MN * (max_f ** 2)) / sse)
 
 def doMD(pixels1, pixels2):
-    if isinstance(pixels1[0], tuple):
-        vals1 = [c for p in pixels1 for c in p]
-        vals2 = [c for p in pixels2 for c in p]
-    else:
-        vals1 = pixels1
-        vals2 = pixels2
-        
-    if len(vals1) != len(vals2):
+    if len(pixels1) != len(pixels2):
         raise ValueError("Images must have the exact same dimensions for comparison.")
-        
-    md = max(abs(v1 - v2) for v1, v2 in zip(vals1, vals2))
-    return md
+
+    if isinstance(pixels1[0], tuple):
+        md_r = max(abs(p1[0] - p2[0]) for p1, p2 in zip(pixels1, pixels2))
+        md_g = max(abs(p1[1] - p2[1]) for p1, p2 in zip(pixels1, pixels2))
+        md_b = max(abs(p1[2] - p2[2]) for p1, p2 in zip(pixels1, pixels2))
+        return (md_r, md_g, md_b)
+    else:
+        return max(abs(v1 - v2) for v1, v2 in zip(pixels1, pixels2))
+
+def doHistogram(pixels):
+    hist_w = 256
+    hist_h = 200
+    is_rgb = isinstance(pixels[0], tuple)
+
+    if is_rgb:
+        result = [(255, 255, 255)] * (hist_w * hist_h)
+        hist_r, hist_g, hist_b = [0] * 256, [0] * 256, [0] * 256
+
+        for p in pixels:
+            hist_r[p[0]] += 1
+            hist_g[p[1]] += 1
+            hist_b[p[2]] += 1
+
+        max_val = max(max(hist_r), max(hist_g), max(hist_b))
+        if max_val == 0: max_val = 1
+
+        for x in range(256):
+            r_bar = int((hist_r[x] / max_val) * hist_h)
+            g_bar = int((hist_g[x] / max_val) * hist_h)
+            b_bar = int((hist_b[x] / max_val) * hist_h)
+
+            for y in range(hist_h):
+                r_col = 255 if (hist_h - y) > r_bar else 0
+                g_col = 255 if (hist_h - y) > g_bar else 0
+                b_col = 255 if (hist_h - y) > b_bar else 0
+                result[y * hist_w + x] = (r_col, g_col, b_col)
+    else:
+        result = [255] * (hist_w * hist_h)
+        hist = [0] * 256
+
+        for p in pixels:
+            hist[p] += 1
+
+        max_val = max(hist)
+        if max_val == 0: max_val = 1
+
+        for x in range(256):
+            bar_h = int((hist[x] / max_val) * hist_h)
+            for y in range(hist_h - bar_h, hist_h):
+                result[y * hist_w + x] = 0
+
+    return result, hist_w, hist_h
+
+def doHexponent(pixels, g_min_param, g_max_param):
+    g_min = int(g_min_param)
+    g_max = int(g_max_param)
+    if not (0 <= g_min < g_max <= 255):
+        raise ValueError("g_min and g_max must satisfy 0 <= g_min < g_max <= 255.")
+
+    N = len(pixels)
+    if N <= 1:
+        raise ValueError("Image must contain at least 2 pixels.")
+
+    alpha = math.log(N) / (g_max - g_min)
+    is_rgb = isinstance(pixels[0], tuple)
+    result = []
+
+    def calculate_lut(hist):
+        cdf = [0] * 256
+        cdf[0] = hist[0]
+        for i in range(1, 256):
+            cdf[i] = cdf[i - 1] + hist[i]
+
+        lut = [0] * 256
+        for i in range(256):
+            cdf_val = cdf[i]
+            if cdf_val >= N:
+                cdf_val = N - 1
+            val = g_min - (1.0 / alpha) * math.log(1.0 - (cdf_val / float(N)))
+            lut[i] = max(g_min, min(g_max, int(round(val))))
+        return lut
+
+    if is_rgb:
+        hsv_pixels = []
+        hist_v = [0] * 256
+        for r, g, b in pixels:
+            h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+            v_int = int(round(v * 255))
+            hsv_pixels.append((h, s, v_int))
+            hist_v[v_int] += 1
+
+        lut_v = calculate_lut(hist_v)
+
+        for h, s, v_int in hsv_pixels:
+            new_v = lut_v[v_int] / 255.0
+            r, g, b = colorsys.hsv_to_rgb(h, s, new_v)
+            result.append((
+                max(0, min(255, int(round(r * 255)))),
+                max(0, min(255, int(round(g * 255)))),
+                max(0, min(255, int(round(b * 255))))
+            ))
+    else:
+        hist = [0] * 256
+        for p in pixels:
+            hist[p] += 1
+
+        lut = calculate_lut(hist)
+        for p in pixels:
+            result.append(lut[p])
+
+    return result
+
+def doCMean(pixels):
+    N = len(pixels)
+    is_rgb = isinstance(pixels[0], tuple)
+    if is_rgb:
+        hr, hg, hb = [0] * 256, [0] * 256, [0] * 256
+        for p in pixels:
+            hr[p[0]] += 1
+            hg[p[1]] += 1
+            hb[p[2]] += 1
+        mean_r = sum(m * hr[m] for m in range(256)) / N
+        mean_g = sum(m * hg[m] for m in range(256)) / N
+        mean_b = sum(m * hb[m] for m in range(256)) / N
+        return (mean_r, mean_g, mean_b)
+    else:
+        h = [0] * 256
+        for p in pixels:
+            h[p] += 1
+        return sum(m * h[m] for m in range(256)) / N
+
+def doCVariance(pixels):
+    N = len(pixels)
+    is_rgb = isinstance(pixels[0], tuple)
+    if is_rgb:
+        hr, hg, hb = [0] * 256, [0] * 256, [0] * 256
+        for p in pixels:
+            hr[p[0]] += 1
+            hg[p[1]] += 1
+            hb[p[2]] += 1
+        mean_r = sum(m * hr[m] for m in range(256)) / N
+        mean_g = sum(m * hg[m] for m in range(256)) / N
+        mean_b = sum(m * hb[m] for m in range(256)) / N
+        var_r = sum(((m - mean_r) ** 2) * hr[m] for m in range(256)) / N
+        var_g = sum(((m - mean_g) ** 2) * hg[m] for m in range(256)) / N
+        var_b = sum(((m - mean_b) ** 2) * hb[m] for m in range(256)) / N
+        return (var_r, var_g, var_b)
+    else:
+        h = [0] * 256
+        for p in pixels:
+            h[p] += 1
+        mean = sum(m * h[m] for m in range(256)) / N
+        return sum(((m - mean) ** 2) * h[m] for m in range(256)) / N
+
+def doCStdev(pixels):
+    N = len(pixels)
+    is_rgb = isinstance(pixels[0], tuple)
+    if is_rgb:
+        hr, hg, hb = [0] * 256, [0] * 256, [0] * 256
+        for p in pixels:
+            hr[p[0]] += 1
+            hg[p[1]] += 1
+            hb[p[2]] += 1
+        mean_r = sum(m * hr[m] for m in range(256)) / N
+        mean_g = sum(m * hg[m] for m in range(256)) / N
+        mean_b = sum(m * hb[m] for m in range(256)) / N
+        var_r = sum(((m - mean_r) ** 2) * hr[m] for m in range(256)) / N
+        var_g = sum(((m - mean_g) ** 2) * hg[m] for m in range(256)) / N
+        var_b = sum(((m - mean_b) ** 2) * hb[m] for m in range(256)) / N
+        return (math.sqrt(var_r), math.sqrt(var_g), math.sqrt(var_b))
+    else:
+        h = [0] * 256
+        for p in pixels:
+            h[p] += 1
+        mean = sum(m * h[m] for m in range(256)) / N
+        var = sum(((m - mean) ** 2) * h[m] for m in range(256)) / N
+        return math.sqrt(var)
+
+def doCVarCoI(pixels):
+    N = len(pixels)
+    is_rgb = isinstance(pixels[0], tuple)
+    if is_rgb:
+        hr, hg, hb = [0] * 256, [0] * 256, [0] * 256
+        for p in pixels:
+            hr[p[0]] += 1
+            hg[p[1]] += 1
+            hb[p[2]] += 1
+        mean_r = sum(m * hr[m] for m in range(256)) / N
+        mean_g = sum(m * hg[m] for m in range(256)) / N
+        mean_b = sum(m * hb[m] for m in range(256)) / N
+        var_r = sum(((m - mean_r) ** 2) * hr[m] for m in range(256)) / N
+        var_g = sum(((m - mean_g) ** 2) * hg[m] for m in range(256)) / N
+        var_b = sum(((m - mean_b) ** 2) * hb[m] for m in range(256)) / N
+        vc_r = math.sqrt(var_r) / mean_r if mean_r != 0 else float('inf')
+        vc_g = math.sqrt(var_g) / mean_g if mean_g != 0 else float('inf')
+        vc_b = math.sqrt(var_b) / mean_b if mean_b != 0 else float('inf')
+        return (vc_r, vc_g, vc_b)
+    else:
+        h = [0] * 256
+        for p in pixels:
+            h[p] += 1
+        mean = sum(m * h[m] for m in range(256)) / N
+        var = sum(((m - mean) ** 2) * h[m] for m in range(256)) / N
+        return math.sqrt(var) / mean if mean != 0 else float('inf')
+
+def doCAsyCo(pixels):
+    N = len(pixels)
+    is_rgb = isinstance(pixels[0], tuple)
+    if is_rgb:
+        hr, hg, hb = [0] * 256, [0] * 256, [0] * 256
+        for p in pixels:
+            hr[p[0]] += 1
+            hg[p[1]] += 1
+            hb[p[2]] += 1
+        mean_r = sum(m * hr[m] for m in range(256)) / N
+        mean_g = sum(m * hg[m] for m in range(256)) / N
+        mean_b = sum(m * hb[m] for m in range(256)) / N
+        var_r = sum(((m - mean_r) ** 2) * hr[m] for m in range(256)) / N
+        var_g = sum(((m - mean_g) ** 2) * hg[m] for m in range(256)) / N
+        var_b = sum(((m - mean_b) ** 2) * hb[m] for m in range(256)) / N
+        std_r, std_g, std_b = math.sqrt(var_r), math.sqrt(var_g), math.sqrt(var_b)
+
+        asy_r = (1 / (std_r ** 3)) * (sum(((m - mean_r) ** 3) * hr[m] for m in range(256)) / N) if std_r != 0 else float('inf')
+        asy_g = (1 / (std_g ** 3)) * (sum(((m - mean_g) ** 3) * hg[m] for m in range(256)) / N) if std_g != 0 else float('inf')
+        asy_b = (1 / (std_b ** 3)) * (sum(((m - mean_b) ** 3) * hb[m] for m in range(256)) / N) if std_b != 0 else float('inf')
+        return (asy_r, asy_g, asy_b)
+    else:
+        h = [0] * 256
+        for p in pixels:
+            h[p] += 1
+        mean = sum(m * h[m] for m in range(256)) / N
+        var = sum(((m - mean) ** 2) * h[m] for m in range(256)) / N
+        std = math.sqrt(var)
+        if std == 0: return float('inf')
+        return (1 / (std ** 3)) * (sum(((m - mean) ** 3) * h[m] for m in range(256)) / N)
+
+def doCFlaCo(pixels):
+    N = len(pixels)
+    is_rgb = isinstance(pixels[0], tuple)
+    if is_rgb:
+        hr, hg, hb = [0] * 256, [0] * 256, [0] * 256
+        for p in pixels:
+            hr[p[0]] += 1
+            hg[p[1]] += 1
+            hb[p[2]] += 1
+        mean_r = sum(m * hr[m] for m in range(256)) / N
+        mean_g = sum(m * hg[m] for m in range(256)) / N
+        mean_b = sum(m * hb[m] for m in range(256)) / N
+        var_r = sum(((m - mean_r) ** 2) * hr[m] for m in range(256)) / N
+        var_g = sum(((m - mean_g) ** 2) * hg[m] for m in range(256)) / N
+        var_b = sum(((m - mean_b) ** 2) * hb[m] for m in range(256)) / N
+        std_r, std_g, std_b = math.sqrt(var_r), math.sqrt(var_g), math.sqrt(var_b)
+
+        fla_r = (1 / (std_r ** 4)) * (sum(((m - mean_r) ** 4) * hr[m] for m in range(256)) / N) - 3 if std_r != 0 else float('inf')
+        fla_g = (1 / (std_g ** 4)) * (sum(((m - mean_g) ** 4) * hg[m] for m in range(256)) / N) - 3 if std_g != 0 else float('inf')
+        fla_b = (1 / (std_b ** 4)) * (sum(((m - mean_b) ** 4) * hb[m] for m in range(256)) / N) - 3 if std_b != 0 else float('inf')
+        return (fla_r, fla_g, fla_b)
+    else:
+        h = [0] * 256
+        for p in pixels:
+            h[p] += 1
+        mean = sum(m * h[m] for m in range(256)) / N
+        var = sum(((m - mean) ** 2) * h[m] for m in range(256)) / N
+        std = math.sqrt(var)
+        if std == 0: return float('inf')
+        return (1 / (std ** 4)) * (sum(((m - mean) ** 4) * h[m] for m in range(256)) / N) - 3
+
+def doCVarCoII(pixels):
+    N = len(pixels)
+    is_rgb = isinstance(pixels[0], tuple)
+    if is_rgb:
+        hr, hg, hb = [0] * 256, [0] * 256, [0] * 256
+        for p in pixels:
+            hr[p[0]] += 1
+            hg[p[1]] += 1
+            hb[p[2]] += 1
+        vc2_r = (1 / (N ** 2)) * sum(h ** 2 for h in hr)
+        vc2_g = (1 / (N ** 2)) * sum(h ** 2 for h in hg)
+        vc2_b = (1 / (N ** 2)) * sum(h ** 2 for h in hb)
+        return (vc2_r, vc2_g, vc2_b)
+    else:
+        h = [0] * 256
+        for p in pixels:
+            h[p] += 1
+        return (1 / (N ** 2)) * sum(val ** 2 for val in h)
+
+def doCEntropy(pixels):
+    N = len(pixels)
+    is_rgb = isinstance(pixels[0], tuple)
+    if is_rgb:
+        hr, hg, hb = [0] * 256, [0] * 256, [0] * 256
+        for p in pixels:
+            hr[p[0]] += 1
+            hg[p[1]] += 1
+            hb[p[2]] += 1
+
+        ent_r, ent_g, ent_b = 0, 0, 0
+        for val in hr:
+            if val > 0: ent_r -= (val / N) * math.log2(val / N)
+        for val in hg:
+            if val > 0: ent_g -= (val / N) * math.log2(val / N)
+        for val in hb:
+            if val > 0: ent_b -= (val / N) * math.log2(val / N)
+        return (ent_r, ent_g, ent_b)
+    else:
+        h = [0] * 256
+        for p in pixels:
+            h[p] += 1
+        entropy = 0
+        for val in h:
+            if val > 0:
+                p = val / N
+                entropy -= p * math.log2(p)
+        return entropy
+
+def doConvolutionUniversal(pixels, width, height, mask):
+    result = []
+    is_rgb = isinstance(pixels[0], tuple)
+
+    for y in range(height):
+        for x in range(width):
+            if is_rgb:
+                sum_r, sum_g, sum_b = 0, 0, 0
+                for dy in range(-1, 2):
+                    for dx in range(-1, 2):
+                        cy = max(0, min(height - 1, y + dy))
+                        cx = max(0, min(width - 1, x + dx))
+                        weight = mask[dy + 1][dx + 1]
+
+                        p = pixels[cy * width + cx]
+                        sum_r += p[0] * weight
+                        sum_g += p[1] * weight
+                        sum_b += p[2] * weight
+                result.append((
+                    min(255, abs(int(sum_r))),
+                    min(255, abs(int(sum_g))),
+                    min(255, abs(int(sum_b)))
+                ))
+            else:
+                sum_v = 0
+                for dy in range(-1, 2):
+                    for dx in range(-1, 2):
+                        cy = max(0, min(height - 1, y + dy))
+                        cx = max(0, min(width - 1, x + dx))
+                        weight = mask[dy + 1][dx + 1]
+
+                        sum_v += pixels[cy * width + cx] * weight
+                result.append(min(255, abs(int(sum_v))))
+    return result
+
+def doLaplaceOptimized(pixels, width, height):
+    result = []
+    is_rgb = isinstance(pixels[0], tuple)
+
+    if is_rgb:
+        col_r = [0] * width
+        col_g = [0] * width
+        col_b = [0] * width
+
+        for y in range(height):
+            y_up = max(0, y - 1) * width
+            y_cen = y * width
+            y_down = min(height - 1, y + 1) * width
+
+            for x in range(width):
+                p_u = pixels[y_up + x]
+                p_c = pixels[y_cen + x]
+                p_d = pixels[y_down + x]
+                col_r[x] = p_u[0] + p_c[0] + p_d[0]
+                col_g[x] = p_u[1] + p_c[1] + p_d[1]
+                col_b[x] = p_u[2] + p_c[2] + p_d[2]
+
+            x1 = min(width - 1, 1)
+            box_r = col_r[0] + col_r[0] + col_r[x1]
+            box_g = col_g[0] + col_g[0] + col_g[x1]
+            box_b = col_b[0] + col_b[0] + col_b[x1]
+
+            for x in range(width):
+                c = pixels[y_cen + x]
+                r_val = abs(box_r - ((c[0] << 3) + c[0]))
+                g_val = abs(box_g - ((c[1] << 3) + c[1]))
+                b_val = abs(box_b - ((c[2] << 3) + c[2]))
+
+                result.append((min(255, r_val), min(255, g_val), min(255, b_val)))
+
+                x_out = max(0, x - 1)
+                x_in = min(width - 1, x + 2)
+                box_r += col_r[x_in] - col_r[x_out]
+                box_g += col_g[x_in] - col_g[x_out]
+                box_b += col_b[x_in] - col_b[x_out]
+    else:
+        col_v = [0] * width
+        for y in range(height):
+            y_up = max(0, y - 1) * width
+            y_cen = y * width
+            y_down = min(height - 1, y + 1) * width
+
+            for x in range(width):
+                col_v[x] = pixels[y_up + x] + pixels[y_cen + x] + pixels[y_down + x]
+
+            x1 = min(width - 1, 1)
+            box_v = col_v[0] + col_v[0] + col_v[x1]
+
+            for x in range(width):
+                c = pixels[y_cen + x]
+                v = abs(box_v - ((c << 3) + c))
+                result.append(min(255, v))
+
+                x_out = max(0, x - 1)
+                x_in = min(width - 1, x + 2)
+                box_v += col_v[x_in] - col_v[x_out]
+
+    return result
+
+def doRobertsII(pixels, width, height):
+    result = []
+    is_rgb = isinstance(pixels[0], tuple)
+    
+    for y in range(height):
+        for x in range(width):
+            x_curr = x
+            y_curr = y
+            x_next = min(width - 1, x + 1)
+            y_next = min(height - 1, y + 1)
+            
+            if is_rgb:
+                p00 = pixels[y_curr * width + x_curr]
+                p11 = pixels[y_next * width + x_next]
+                p10 = pixels[y_curr * width + x_next]
+                p01 = pixels[y_next * width + x_curr]
+                
+                r_val = abs(p00[0] - p11[0]) + abs(p10[0] - p01[0])
+                g_val = abs(p00[1] - p11[1]) + abs(p10[1] - p01[1])
+                b_val = abs(p00[2] - p11[2]) + abs(p10[2] - p01[2])
+                
+                result.append((max(0, min(255, r_val)), max(0, min(255, g_val)), max(0, min(255, b_val))))
+            else:
+                p00 = pixels[y_curr * width + x_curr]
+                p11 = pixels[y_next * width + x_next]
+                p10 = pixels[y_curr * width + x_next]
+                p01 = pixels[y_next * width + x_curr]
+                
+                v = abs(p00 - p11) + abs(p10 - p01)
+                result.append(max(0, min(255, v)))
+                
+    return result
+
+def parse_offsets(offset_str):
+    offsets = []
+    for item in offset_str.split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        parts = item.split(",")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid offset '{item}'. Expected format: dx,dy;dx,dy")
+        offsets.append((int(parts[0]), int(parts[1])))
+    if not offsets:
+        raise ValueError("Offset list cannot be empty.")
+    return offsets
+
+def parse_hmt_offsets(hmt_str):
+    if "|" in hmt_str:
+        parts = hmt_str.split("|")
+        if len(parts) != 2:
+            raise ValueError("Invalid HMT format. Expected: B1:dx,dy;...|B2:dx,dy;...")
+        b1_raw = parts[0].split(":", 1)[1] if ":" in parts[0] else parts[0]
+        b2_raw = parts[1].split(":", 1)[1] if ":" in parts[1] else parts[1]
+        return parse_offsets(b1_raw), parse_offsets(b2_raw)
+    b1 = parse_offsets(hmt_str)
+    b1_set = set(b1)
+    b2 = [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1) if (dx, dy) not in b1_set]
+    return b1, b2
+
+def pack_to_bitrows(pixels, width, height, threshold=128):
+    bitrows = [0] * height
+    is_rgb = isinstance(pixels[0], tuple)
+    for y in range(height):
+        row_val = 0
+        row_offset = y * width
+        for x in range(width):
+            p = pixels[row_offset + x]
+            val = (p[0] + p[1] + p[2]) // 3 if is_rgb else p
+            if val >= threshold:
+                row_val |= (1 << (width - 1 - x))
+        bitrows[y] = row_val
+    return bitrows
+
+def unpack_from_bitrows(bitrows, width, height, mode):
+    fg = (255, 255, 255) if mode == "RGB" else 255
+    bg = (0, 0, 0) if mode == "RGB" else 0
+    result = [bg] * (width * height)
+    for y in range(height):
+        row_val = bitrows[y]
+        if row_val == 0:
+            continue
+        row_offset = y * width
+        for x in range(width):
+            if (row_val >> (width - 1 - x)) & 1:
+                result[row_offset + x] = fg
+    return result
+
+def _shift_row(row_val, dx, width, row_mask, fill_one=False):
+    if dx == 0:
+        return row_val & row_mask
+    if abs(dx) >= width:
+        return row_mask if fill_one else 0
+    if dx > 0:
+        shifted = (row_val << dx) & row_mask
+        if fill_one:
+            shifted |= ((1 << dx) - 1)
+        return shifted
+    else:
+        s = -dx
+        shifted = row_val >> s
+        if fill_one:
+            shifted |= ((1 << s) - 1) << (width - s)
+        return shifted & row_mask
+
+def morph_dilate_bitrows(bitrows, width, height, offsets):
+    row_mask = (1 << width) - 1
+    out = [0] * height
+    for dx, dy in offsets:
+        src_dx = -dx
+        src_dy = -dy
+        for y in range(height):
+            sy = y + src_dy
+            if 0 <= sy < height:
+                out[y] |= _shift_row(bitrows[sy], src_dx, width, row_mask, fill_one=False)
+    return out
+
+def morph_erode_bitrows(bitrows, width, height, offsets):
+    row_mask = (1 << width) - 1
+    out = [row_mask] * height
+    for dx, dy in offsets:
+        for y in range(height):
+            sy = y + dy
+            if 0 <= sy < height:
+                out[y] &= _shift_row(bitrows[sy], dx, width, row_mask, fill_one=False)
+            else:
+                out[y] = 0
+    return out
+
+def morph_open_bitrows(bitrows, width, height, offsets):
+    eroded = morph_erode_bitrows(bitrows, width, height, offsets)
+    return morph_dilate_bitrows(eroded, width, height, offsets)
+
+def morph_close_bitrows(bitrows, width, height, offsets):
+    dilated = morph_dilate_bitrows(bitrows, width, height, offsets)
+    return morph_erode_bitrows(dilated, width, height, offsets)
+
+def morph_hmt_bitrows(bitrows, width, height, b1_offsets, b2_offsets):
+    row_mask = (1 << width) - 1
+    complement = [(~r) & row_mask for r in bitrows]
+    hit = morph_erode_bitrows(bitrows, width, height, b1_offsets)
+    miss = morph_erode_bitrows(complement, width, height, b2_offsets)
+    return [h & m for h, m in zip(hit, miss)]
+
+def doDilate(pixels, width, height, mode, offsets_param):
+    offsets = parse_offsets(offsets_param)
+    bitrows = pack_to_bitrows(pixels, width, height)
+    res_bits = morph_dilate_bitrows(bitrows, width, height, offsets)
+    return unpack_from_bitrows(res_bits, width, height, mode)
+
+def doErode(pixels, width, height, mode, offsets_param):
+    offsets = parse_offsets(offsets_param)
+    bitrows = pack_to_bitrows(pixels, width, height)
+    res_bits = morph_erode_bitrows(bitrows, width, height, offsets)
+    return unpack_from_bitrows(res_bits, width, height, mode)
+
+def doOpen(pixels, width, height, mode, offsets_param):
+    offsets = parse_offsets(offsets_param)
+    bitrows = pack_to_bitrows(pixels, width, height)
+    res_bits = morph_open_bitrows(bitrows, width, height, offsets)
+    return unpack_from_bitrows(res_bits, width, height, mode)
+
+def doClose(pixels, width, height, mode, offsets_param):
+    offsets = parse_offsets(offsets_param)
+    bitrows = pack_to_bitrows(pixels, width, height)
+    res_bits = morph_close_bitrows(bitrows, width, height, offsets)
+    return unpack_from_bitrows(res_bits, width, height, mode)
+
+def doHMT(pixels, width, height, mode, hmt_param):
+    b1, b2 = parse_hmt_offsets(hmt_param)
+    bitrows = pack_to_bitrows(pixels, width, height)
+    res_bits = morph_hmt_bitrows(bitrows, width, height, b1, b2)
+    return unpack_from_bitrows(res_bits, width, height, mode)
+
+def doMorphM1(pixels, width, height, mode, variant_idx, offsets_param=None):
+    v = int(variant_idx)
+    if v not in (1, 2, 3):
+        raise ValueError("M1 sub-operation must be 1 ((A+B)\\A), 2 (A\\(A-B)), or 3 ((A+B)\\(A-B)).")
+
+    if offsets_param:
+        offsets = parse_offsets(offsets_param)
+    else:
+        offsets = [(dx, dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
+
+    row_mask = (1 << width) - 1
+    A = pack_to_bitrows(pixels, width, height)
+
+    if v == 1:
+        dilated = morph_dilate_bitrows(A, width, height, offsets)
+        res_bits = [d & (~a & row_mask) for d, a in zip(dilated, A)]
+    elif v == 2:
+        eroded = morph_erode_bitrows(A, width, height, offsets)
+        res_bits = [a & (~e & row_mask) for a, e in zip(A, eroded)]
+    else:
+        dilated = morph_dilate_bitrows(A, width, height, offsets)
+        eroded = morph_erode_bitrows(A, width, height, offsets)
+        res_bits = [d & (~e & row_mask) for d, e in zip(dilated, eroded)]
+
+    return unpack_from_bitrows(res_bits, width, height, mode)
+
+def doRegionGrowing(pixels, width, height, mode, threshold_param, connectivity_param="8", seeds_param="auto", merge_param="0"):
+    threshold = float(threshold_param)
+    if threshold < 0:
+        raise ValueError("Homogeneity threshold must be >= 0.")
+
+    conn = int(connectivity_param)
+    if conn not in (4, 8):
+        raise ValueError("Connectivity must be 4 or 8.")
+
+    merge_thresh = float(merge_param)
+    if merge_thresh < 0:
+        raise ValueError("Merge threshold must be >= 0.")
+
+    N = width * height
+    is_rgb = isinstance(pixels[0], tuple)
+    labels = array('i', [-1] * N)
+
+    if conn == 4:
+        neighbours = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    else:
+        neighbours = [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)]
+
+    def pixel_dist(p1, p2):
+        if is_rgb:
+            dr = p1[0] - p2[0]
+            dg = p1[1] - p2[1]
+            db = p1[2] - p2[2]
+            return math.sqrt(dr * dr + dg * dg + db * db)
+        return abs(p1 - p2)
+
+    seed_indices = []
+    auto_mode = (seeds_param.lower() == "auto")
+    if not auto_mode:
+        for pair in seeds_param.split(";"):
+            pair = pair.strip()
+            if not pair:
+                continue
+            parts = pair.split(",")
+            if len(parts) != 2:
+                raise ValueError(f"Invalid seed coordinate '{pair}'. Expected format: x,y;x,y")
+            sx, sy = int(parts[0]), int(parts[1])
+            if not (0 <= sx < width and 0 <= sy < height):
+                raise ValueError(f"Seed ({sx}, {sy}) is outside image dimensions ({width}x{height}).")
+            seed_indices.append(sy * width + sx)
+
+    region_counts = []
+    region_sums = []
+    queue = deque()
+
+    def grow_from_seed(seed_idx, reg_id):
+        labels[seed_idx] = reg_id
+        seed_val = pixels[seed_idx]
+        count = 1
+        if is_rgb:
+            s_r, s_g, s_b = seed_val[0], seed_val[1], seed_val[2]
+        else:
+            s_v = seed_val
+
+        queue.append(seed_idx)
+        while queue:
+            curr_idx = queue.popleft()
+            cx = curr_idx % width
+            cy = curr_idx // width
+            curr_val = pixels[curr_idx]
+
+            for dx, dy in neighbours:
+                nx = cx + dx
+                ny = cy + dy
+                if 0 <= nx < width and 0 <= ny < height:
+                    n_idx = ny * width + nx
+                    if labels[n_idx] == -1:
+                        n_val = pixels[n_idx]
+                        if pixel_dist(seed_val, n_val) <= threshold and pixel_dist(curr_val, n_val) <= threshold:
+                            labels[n_idx] = reg_id
+                            queue.append(n_idx)
+                            count += 1
+                            if is_rgb:
+                                s_r += n_val[0]
+                                s_g += n_val[1]
+                                s_b += n_val[2]
+                            else:
+                                s_v += n_val
+
+        region_counts.append(count)
+        if is_rgb:
+            region_sums.append([s_r, s_g, s_b])
+        else:
+            region_sums.append([s_v])
+
+    reg_id = 0
+    if auto_mode:
+        for idx in range(N):
+            if labels[idx] == -1:
+                grow_from_seed(idx, reg_id)
+                reg_id += 1
+    else:
+        for idx in seed_indices:
+            if labels[idx] == -1:
+                grow_from_seed(idx, reg_id)
+                reg_id += 1
+
+    num_regions = reg_id
+    if merge_thresh > 0 and num_regions > 1:
+        parent = list(range(num_regions))
+
+        def find(r):
+            while parent[r] != r:
+                parent[r] = parent[parent[r]]
+                r = parent[r]
+            return r
+
+        adjacent_pairs = set()
+        for y in range(height):
+            row_off = y * width
+            for x in range(width):
+                r1 = labels[row_off + x]
+                if r1 == -1:
+                    continue
+                if x + 1 < width:
+                    r2 = labels[row_off + x + 1]
+                    if r2 != -1 and r1 != r2:
+                        adjacent_pairs.add((min(r1, r2), max(r1, r2)))
+                if y + 1 < height:
+                    r2 = labels[row_off + width + x]
+                    if r2 != -1 and r1 != r2:
+                        adjacent_pairs.add((min(r1, r2), max(r1, r2)))
+
+        for r1, r2 in sorted(adjacent_pairs):
+            root1, root2 = find(r1), find(r2)
+            if root1 == root2:
+                continue
+            c1, c2 = region_counts[root1], region_counts[root2]
+            if is_rgb:
+                m1 = (region_sums[root1][0] / c1, region_sums[root1][1] / c1, region_sums[root1][2] / c1)
+                m2 = (region_sums[root2][0] / c2, region_sums[root2][1] / c2, region_sums[root2][2] / c2)
+                dist = pixel_dist(m1, m2)
+            else:
+                dist = abs((region_sums[root1][0] / c1) - (region_sums[root2][0] / c2))
+
+            if dist <= merge_thresh:
+                parent[root2] = root1
+                region_counts[root1] += c2
+                if is_rgb:
+                    region_sums[root1][0] += region_sums[root2][0]
+                    region_sums[root1][1] += region_sums[root2][1]
+                    region_sums[root1][2] += region_sums[root2][2]
+                else:
+                    region_sums[root1][0] += region_sums[root2][0]
+
+        for idx in range(N):
+            if labels[idx] != -1:
+                labels[idx] = find(labels[idx])
+
+    region_colors = {}
+    unique_roots = set(labels)
+    unique_roots.discard(-1)
+    for r in unique_roots:
+        c = region_counts[r]
+        if is_rgb:
+            region_colors[r] = (
+                int(round(region_sums[r][0] / c)),
+                int(round(region_sums[r][1] / c)),
+                int(round(region_sums[r][2] / c))
+            )
+        else:
+            region_colors[r] = int(round(region_sums[r][0] / c))
+
+    unassigned_color = (0, 0, 0) if is_rgb else 0
+    result = [region_colors[lbl] if lbl != -1 else unassigned_color for lbl in labels]
+    print(f"[REGION GROWING] Segmented into {len(unique_roots)} distinct region(s).")
+    return result
 
 
 def printHelp():
-    print("""
+    print(r"""
 Image Processing Application
 
 Usage:
-    python myWonderfulImProcApp.py --brightness VALUE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --contrast VALUE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --negative images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --hflip images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --vflip images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --dflip images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --shrink VALUE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --enlarge VALUE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --min WINDOW_SIZE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --max WINDOW_SIZE images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --adaptive SMAX images_input\input.bmp images_output\output.bmp
-    python myWonderfulImProcApp.py --mse images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp.py --pmse images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp.py --snr images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp.py --psnr images_input\original.bmp images_input\compared.bmp
-    python myWonderfulImProcApp.py --md images_input\original.bmp images_input\compared.bmp
-    
+    python myWonderfulImProcApp_3.py --brightness VALUE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --contrast VALUE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --negative images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --hflip images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --vflip images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --dflip images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --shrink VALUE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --enlarge VALUE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --min WINDOW_SIZE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --max WINDOW_SIZE images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --adaptive SMAX images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --mse images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp_3.py --pmse images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp_3.py --snr images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp_3.py --psnr images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp_3.py --md images_input\original.bmp images_input\compared.bmp
+    python myWonderfulImProcApp_3.py --histogram images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --hexponent GMIN GMAX images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --cmean images_input\input.bmp
+    python myWonderfulImProcApp_3.py --cvariance images_input\input.bmp
+    python myWonderfulImProcApp_3.py --cstdev images_input\input.bmp
+    python myWonderfulImProcApp_3.py --cvarcoi images_input\input.bmp
+    python myWonderfulImProcApp_3.py --casyco images_input\input.bmp
+    python myWonderfulImProcApp_3.py --cflaco images_input\input.bmp
+    python myWonderfulImProcApp_3.py --cvarcoii images_input\input.bmp
+    python myWonderfulImProcApp_3.py --centropy images_input\input.bmp
+    python myWonderfulImProcApp_3.py --slaplace images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --orobertsii images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --dilate OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --erode OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --open OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --close OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --hmt HMT_OFFSETS images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --morphm1 OP [OFFSETS] images_input\input.bmp images_output\output.bmp
+    python myWonderfulImProcApp_3.py --regrow THRESHOLD [CONN] [SEEDS] [MERGE_THRESH] images_input\input.bmp images_output\output.bmp
+
 Commands:
-    --brightness VALUE  : Modify brightness by adding VALUE to each pixel channel.
-    --contrast VALUE    : Modify contrast using a linear factor.
-    --negative          : Invert each pixel channel.
-    --hflip             : Flip the image horizontally.
-    --vflip             : Flip the image vertically.
-    --dflip             : Flip the image diagonally.
-    --shrink VALUE      : Shrink the image by an integer factor.
-    --enlarge VALUE     : Enlarge the image by an integer factor.
-    --min WINDOW_SIZE   : Apply Minimum filter (odd window size).
-    --max WINDOW_SIZE   : Apply Maximum filter (odd window size).
-    --adaptive SMAX     : Apply Adaptive Median filter (odd max window size).
-    --mse               : Mean square error
-    --pmse              : Peak mean square error
-    --snr               : Signal to noise ratio [dB]
-    --psnr              : Peak signal to noise ratio [dB]
-    --md                : Maximum difference
+    --brightness VALUE      : Modify brightness by adding VALUE to each pixel channel.
+    --contrast VALUE        : Modify contrast using a linear factor.
+    --negative              : Invert each pixel channel.
+    --hflip                 : Flip the image horizontally.
+    --vflip                 : Flip the image vertically.
+    --dflip                 : Flip the image diagonally.
+    --shrink VALUE          : Shrink the image by an integer factor.
+    --enlarge VALUE         : Enlarge the image by an integer factor.
+    --min WINDOW_SIZE       : Apply Minimum filter (odd window size).
+    --max WINDOW_SIZE       : Apply Maximum filter (odd window size).
+    --adaptive SMAX         : Apply Adaptive Median filter (odd max window size).
+    --mse                   : Mean square error
+    --pmse                  : Peak mean square error
+    --snr                   : Signal to noise ratio [dB]
+    --psnr                  : Peak signal to noise ratio [dB]
+    --md                    : Maximum difference
+    --histogram             : Generate and save a 256x200 image of the histogram.
+    --hexponent GMIN GMAX   : Apply Exponential final probability density function (auto alpha, HSV for RGB).
+    --cmean                 : Image characteristic: Mean
+    --cvariance             : Image characteristic: Variance
+    --cstdev                : Image characteristic: Standard deviation
+    --cvarcoi               : Image characteristic: Variation coefficient I
+    --casyco                : Image characteristic: Asymmetry coefficient
+    --cflaco                : Image characteristic: Flattening coefficient
+    --cvarcoii              : Image characteristic: Variation coefficient II
+    --centropy              : Image characteristic: Information source entropy
+    --slaplace              : Extract details using optimized -8 Laplacian linear filter.
+    --orobertsii            : Non-linear filtration using Roberts operator II.
+    --dilate OFFSETS        : Morphological dilation using dx,dy;dx,dy offsets.
+    --erode OFFSETS         : Morphological erosion using dx,dy;dx,dy offsets.
+    --open OFFSETS          : Morphological opening using dx,dy;dx,dy offsets.
+    --close OFFSETS         : Morphological closing using dx,dy;dx,dy offsets.
+    --hmt HMT_OFFSETS       : Hit-or-Miss transform using B1:dx,dy;...|B2:dx,dy;...
+    --morphm1 OP [OFFSETS]  : Variant M1 boundary/gradient extraction (OP: 1=(A+B)\A, 2=A\(A-B), 3=(A+B)\(A-B)).
+    --regrow THRESH [...]   : Region growing segmentation. Optional args: CONN (4|8, default 8), SEEDS (auto or x,y;x,y), MERGE_THRESH (default 0).
     
-    --help              : Display this help message.
+    --help                  : Display this help message.
 """)
 
 ###########################
@@ -409,20 +1257,63 @@ def main():
 
     command = sys.argv[1]
     
-    # Define groups of commands
     metric_commands = ("--mse", "--pmse", "--snr", "--psnr", "--md")
+    char_commands = (
+        "--cmean", "--cvariance", "--cstdev", "--cvarcoi",
+        "--casyco", "--cflaco", "--cvarcoii", "--centropy"
+    )
 
-    # Operations requiring an additional parameter (Value, Factor, Window Size)
-    if command in ("--brightness", "--contrast", "--shrink", "--enlarge", "--min", "--max", "--adaptive"):
+    if command in ("--brightness", "--contrast", "--shrink", "--enlarge", "--min", "--max", "--adaptive", "--dilate", "--erode", "--open", "--close", "--hmt"):
         if len(sys.argv) != 5:
-            print("Usage: command VALUE input.bmp output.bmp")
+            print("Usage: command PARAM input.bmp output.bmp")
             return
         param = sys.argv[2]
         input_file = sys.argv[3]
         output_file = sys.argv[4]
 
-    # Operations that do not require an additional parameter
-    elif command in ("--negative", "--hflip", "--vflip", "--dflip"):
+    elif command == "--morphm1":
+        if len(sys.argv) == 5:
+            param = (sys.argv[2], None)
+            input_file = sys.argv[3]
+            output_file = sys.argv[4]
+        elif len(sys.argv) == 6:
+            param = (sys.argv[2], sys.argv[3])
+            input_file = sys.argv[4]
+            output_file = sys.argv[5]
+        else:
+            print("Usage: --morphm1 OP [OFFSETS] input.bmp output.bmp")
+            return
+
+    elif command == "--regrow":
+        if len(sys.argv) == 5:
+            param = (sys.argv[2], "8", "auto", "0")
+            input_file = sys.argv[3]
+            output_file = sys.argv[4]
+        elif len(sys.argv) == 6:
+            param = (sys.argv[2], sys.argv[3], "auto", "0")
+            input_file = sys.argv[4]
+            output_file = sys.argv[5]
+        elif len(sys.argv) == 7:
+            param = (sys.argv[2], sys.argv[3], sys.argv[4], "0")
+            input_file = sys.argv[5]
+            output_file = sys.argv[6]
+        elif len(sys.argv) == 8:
+            param = (sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+            input_file = sys.argv[6]
+            output_file = sys.argv[7]
+        else:
+            print("Usage: --regrow THRESHOLD [CONN] [SEEDS] [MERGE_THRESH] input.bmp output.bmp")
+            return
+
+    elif command == "--hexponent":
+        if len(sys.argv) != 6:
+            print("Usage: --hexponent GMIN GMAX input.bmp output.bmp")
+            return
+        param = (sys.argv[2], sys.argv[3])
+        input_file = sys.argv[4]
+        output_file = sys.argv[5]
+
+    elif command in ("--negative", "--hflip", "--vflip", "--dflip", "--slaplace", "--histogram", "--orobertsii"):
         if len(sys.argv) != 4:
             print(f"Usage: {command} input.bmp output.bmp")
             return
@@ -430,34 +1321,39 @@ def main():
         input_file = sys.argv[2]
         output_file = sys.argv[3]
         
-    # Metrics computations requiring two input files instead of parameter + output
     elif command in metric_commands:
         if len(sys.argv) != 4:
             print(f"Usage: {command} original_image.bmp compared_image.bmp")
             return
         param = None
         input_file = sys.argv[2]
-        output_file = sys.argv[3] # Represents the compared image here
+        output_file = sys.argv[3]
 
+    elif command in char_commands:
+        if len(sys.argv) != 3:
+            print(f"Usage: {command} input.bmp")
+            return
+        param = None
+        input_file = sys.argv[2]
+        output_file = None
     else:
         print("Unknown command:", command)
         print("Use --help for available commands.")
         return
 
     try:
-        # Open the first image
         with Image.open(input_file) as image:
-            mode = "L" if image.mode == "L" else "RGB"
+            is_binary_input = (image.mode == "1")
+            mode = "L" if image.mode in ("1", "L") else "RGB"
             image = image.convert(mode)
             width, height = image.size
             pixels = list(image.getdata())
 
-        # Process metrics (2 images comparison)
         if command in metric_commands:
             with Image.open(output_file) as image2:
                 image2 = image2.convert(mode)
                 if image2.size != (width, height):
-                    raise ValueError("Images must have the same dimensions for comparison.")
+                    raise ValueError("Images must have the exact same dimensions for comparison.")
                 pixels2 = list(image2.getdata())
                 
             if command == "--mse":
@@ -474,7 +1370,31 @@ def main():
             print(f"[{command.upper()}] Result: {result}")
             return
 
-        # Process standard image transformations
+        if command in char_commands:
+            if command == "--cmean":
+                result = doCMean(pixels)
+            elif command == "--cvariance":
+                result = doCVariance(pixels)
+            elif command == "--cstdev":
+                result = doCStdev(pixels)
+            elif command == "--cvarcoi":
+                result = doCVarCoI(pixels)
+            elif command == "--casyco":
+                result = doCAsyCo(pixels)
+            elif command == "--cflaco":
+                result = doCFlaCo(pixels)
+            elif command == "--cvarcoii":
+                result = doCVarCoII(pixels)
+            elif command == "--centropy":
+                result = doCEntropy(pixels)
+
+            if isinstance(result, tuple):
+                print(f"[{command.upper()}] Result (R, G, B): ({result[0]:.4f}, {result[1]:.4f}, {result[2]:.4f})")
+            else:
+                print(f"[{command.upper()}] Result: {result:.4f}")
+            return
+
+        t_start = time.perf_counter()
         if command == "--brightness":
             pixels = doBrightness(pixels, param)
         elif command == "--contrast":
@@ -497,13 +1417,37 @@ def main():
             pixels = doMax(pixels, width, height, param)
         elif command == "--adaptive":
             pixels = doAdaptive(pixels, width, height, param)
+        elif command == "--hexponent":
+            pixels = doHexponent(pixels, param[0], param[1])
+        elif command == "--histogram":
+            pixels, width, height = doHistogram(pixels)
+        elif command == "--slaplace":
+            pixels = doLaplaceOptimized(pixels, width, height)
+        elif command == "--orobertsii":
+            pixels = doRobertsII(pixels, width, height)
+        elif command == "--dilate":
+            pixels = doDilate(pixels, width, height, mode, param)
+        elif command == "--erode":
+            pixels = doErode(pixels, width, height, mode, param)
+        elif command == "--open":
+            pixels = doOpen(pixels, width, height, mode, param)
+        elif command == "--close":
+            pixels = doClose(pixels, width, height, mode, param)
+        elif command == "--hmt":
+            pixels = doHMT(pixels, width, height, mode, param)
+        elif command == "--morphm1":
+            pixels = doMorphM1(pixels, width, height, mode, param[0], param[1])
+        elif command == "--regrow":
+            pixels = doRegionGrowing(pixels, width, height, mode, param[0], param[1], param[2], param[3])
+        elapsed = time.perf_counter() - t_start
 
-        # Create new image and save
         result_img = Image.new(mode, (width, height))
         result_img.putdata(pixels)
+        if is_binary_input and command in ("--dilate", "--erode", "--open", "--close", "--hmt", "--morphm1"):
+            result_img = result_img.convert("1")
         result_img.save(output_file, format="BMP")
 
-        print("Processing completed successfully.")
+        print(f"Processing completed successfully in {elapsed:.4f} s.")
         print("Output saved to:", output_file)
 
     except (OSError, ValueError) as error:
