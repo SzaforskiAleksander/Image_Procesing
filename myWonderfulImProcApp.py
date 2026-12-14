@@ -1032,7 +1032,57 @@ def _parse_seeds(seeds_param, width, height):
 
 
 # (R1) Image Segmentation: Region Growing & Merging
+def _parse_seeds(seeds_param, width, height):
+    # Convert input to string and make it lowercase
+    spec = str(seeds_param).strip().lower()
+
+    # Case 1: Automatic full-image segmentation
+    if spec == "auto":
+        return [], True
+
+    # Case 2: Uniform grid of seeds
+    if spec.startswith("grid:"):
+        step = int(spec.split(":", 1)[1])
+        if step <= 0:
+            raise ValueError("Grid step must be a positive integer.")
+
+        seeds = []
+        # Start at half-step so seeds are centered in each grid cell rather than on the border
+        offset = step // 2
+        for y in range(offset, height, step):
+            for x in range(offset, width, step):
+                seeds.append((x, y))
+
+        # Fallback: if the image is smaller than the offset, place one seed at the center
+        if not seeds:
+            seeds.append((width // 2, height // 2))
+        return seeds, False
+
+    # Case 3: Manual seed coordinates separated by semicolons
+    seeds = []
+    for pair in spec.split(";"):
+        pair = pair.strip()
+        if not pair:
+            # Skip empty entries
+            continue
+        parts = pair.split(",")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid seed format '{pair}'. Expected 'x,y' or 'x1,y1;x2,y2'.")
+
+        sx, sy = int(parts[0]), int(parts[1])
+        # Ensure the seed lies inside the image boundaries
+        if not (0 <= sx < width and 0 <= sy < height):
+            raise ValueError(f"Seed ({sx}, {sy}) is out of image bounds ({width}x{height}).")
+        seeds.append((sx, sy))
+
+    if not seeds:
+        raise ValueError("At least one seed must be provided (or use 'auto' / 'grid:STEP').")
+    return seeds, False
+
+
+# (R1) Image Segmentation: Region Growing & Merging
 def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seeds_param="auto", merge_param="0", criterion="mean"):
+    # 1. Validate and convert user parameters
     threshold = float(threshold_param)
     if threshold < 0:
         raise ValueError("Segmentation threshold must be non-negative.")
@@ -1049,16 +1099,22 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
     if criterion not in ("mean", "seed", "neighbor"):
         raise ValueError("Criterion must be one of: 'mean', 'seed', 'neighbor'.")
 
+    # Parse seed mode ('auto', 'grid:STEP', or manual 'x,y;...')
     seeds, auto_full = _parse_seeds(seeds_param, width, height)
+
+    # Detect whether the image is RGB or Grayscale
     is_rgb = isinstance(pixels[0], tuple)
     total_pixels = width * height
 
-    # Compact 32-bit signed integer array (-1 = unassigned) to minimize memory footprint
+    # 2. Allocate compact data structures
+    # Flat 1D array storing the region ID of each pixel (-1 means unvisited)
     labels = array('i', [-1]) * total_pixels
 
+    # Precompute squared thresholds for fast RGB Euclidean distance comparisons
     thresh_sq = threshold * threshold
     merge_thresh_sq = merge_threshold * merge_threshold
 
+    # Neighbor offsets for 4-connectivity or 8-connectivity
     if connectivity == 4:
         neighbors = ((-1, 0), (1, 0), (0, -1), (0, 1))
     else:
@@ -1067,6 +1123,7 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
             (-1, -1), (1, -1), (-1, 1), (1, 1),
         )
 
+    # Per-region statistics: pixel count and sum of pixel values
     reg_counts = []
     if is_rgb:
         reg_sum_r = []
@@ -1075,11 +1132,14 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
     else:
         reg_sums = []
 
+    # 3. Helper function: grow a single region from one seed pixel (BFS)
     def grow_from_seed(sx, sy, region_id):
         seed_idx = sy * width + sx
+        # Skip if this seed pixel already belongs to an existing region
         if labels[seed_idx] != -1:
             return False
 
+        # Assign the seed pixel to the new region and initialize running statistics
         labels[seed_idx] = region_id
         seed_val = pixels[seed_idx]
         count = 1
@@ -1089,12 +1149,18 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
         else:
             sv = float(seed_val)
 
+        # Iterative Breadth-First Search (BFS) queue initialized with the seed
         queue = deque([(sx, sy)])
 
         while queue:
+            # Pop the oldest pixel in the frontier
             cx, cy = queue.popleft()
             curr_val = pixels[cy * width + cx]
 
+            # Select the reference value based on the chosen homogeneity criterion:
+            #   - 'mean'     : compare candidate against the region's current average
+            #   - 'seed'     : compare candidate against the original seed pixel
+            #   - 'neighbor' : compare candidate against the adjacent pixel (cx, cy)
             if criterion == "mean":
                 if is_rgb:
                     ref_r = sr / count
@@ -1113,20 +1179,25 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
                 else:
                     ref_v = curr_val
 
+            # Inspect all 4 or 8 neighbors of the current pixel
             for dx, dy in neighbors:
                 nx = cx + dx
                 ny = cy + dy
+                # Check image bounds
                 if 0 <= nx < width and 0 <= ny < height:
                     n_idx = ny * width + nx
+                    # Skip already assigned pixels
                     if labels[n_idx] != -1:
                         continue
 
                     cand = pixels[n_idx]
                     if is_rgb:
+                        # Compute squared Euclidean color distance in RGB space
                         dr = cand[0] - ref_r
                         dg = cand[1] - ref_g
                         db = cand[2] - ref_b
                         if (dr * dr + dg * dg + db * db) <= thresh_sq:
+                            # Accept pixel into the region and update running sums
                             labels[n_idx] = region_id
                             sr += cand[0]
                             sg += cand[1]
@@ -1134,12 +1205,15 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
                             count += 1
                             queue.append((nx, ny))
                     else:
+                        # Compute absolute intensity difference in Grayscale
                         if abs(cand - ref_v) <= threshold:
+                            # Accept pixel into the region and update running sum
                             labels[n_idx] = region_id
                             sv += cand
                             count += 1
                             queue.append((nx, ny))
 
+        # Save final statistics for this region
         reg_counts.append(count)
         if is_rgb:
             reg_sum_r.append(sr)
@@ -1149,9 +1223,10 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
             reg_sums.append(sv)
         return True
 
-    # STAGE 1: Region growing from seed regions
+    # 4. STAGE 1: Region growing from seed regions
     next_region_id = 0
     if auto_full:
+        # Automatic mode: every unvisited pixel starts a new region until the whole image is covered
         for y in range(height):
             row_off = y * width
             for x in range(width):
@@ -1159,21 +1234,26 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
                     if grow_from_seed(x, y, next_region_id):
                         next_region_id += 1
     else:
+        # Manual or Grid mode: grow only from the specified seed coordinates
         for sx, sy in seeds:
             if grow_from_seed(sx, sy, next_region_id):
                 next_region_id += 1
 
-    # STAGE 2: Post-growing region merging via Union-Find (if merge_threshold > 0)
+    # 5. STAGE 2: Post-growing region merging via Union-Find (if merge_threshold > 0)
     num_regions = next_region_id
+    # Disjoint Set Union : initially every region is its own root parent
     parent = array('i', range(num_regions))
 
     def find_root(r):
+        # Find the root representative of region r with path halving
         while parent[r] != r:
             parent[r] = parent[parent[r]]
             r = parent[r]
         return r
 
     if num_regions > 1 and merge_threshold > 0:
+        # Step 5a: Collect all unique pairs of adjacent regions in a single pass over the image
+        # Checking right and bottom neighbors finds every adjacency
         adj_pairs = set()
         for y in range(height):
             row_off = y * width
@@ -1200,10 +1280,12 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
                             if r2 != -1 and r1 != r2:
                                 adj_pairs.add((r1, r2) if r1 < r2 else (r2, r1))
 
+        # Step 5b: Merge adjacent regions whose mean intensities/colors are within merge_threshold
         for r1, r2 in adj_pairs:
             root1 = find_root(r1)
             root2 = find_root(r2)
             if root1 == root2:
+                # Already merged into the same group
                 continue
 
             c1, c2 = reg_counts[root1], reg_counts[root2]
@@ -1216,6 +1298,7 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
                 should_merge = abs((reg_sums[root1] / c1) - (reg_sums[root2] / c2)) <= merge_threshold
 
             if should_merge:
+                # Union by size: attach the smaller region to the larger one and combine statistics
                 if c1 < c2:
                     root1, root2 = root2, root1
                 parent[root2] = root1
@@ -1227,7 +1310,7 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
                 else:
                     reg_sums[root1] += reg_sums[root2]
 
-    # Render each segmented region with its average color/intensity (unassigned pixels remain black)
+    # 6. Build the output image
     region_output = {}
     unique_roots = set()
     for r in range(num_regions):
@@ -1244,9 +1327,11 @@ def doRegionGrowing(pixels, width, height, threshold_param, conn_param="8", seed
             else:
                 region_output[root] = max(0, min(255, int(round(reg_sums[root] / cnt))))
 
+    # Unassigned pixels remain black
     bg_val = (0, 0, 0) if is_rgb else 0
     result = [bg_val if lbl == -1 else region_output[find_root(lbl)] for lbl in labels]
 
+    # Print summary of initial vs. merged region counts for evaluation and reporting
     print(
         f"[R1 REGROW] Seeds: {seeds_param} | Conn: {connectivity} | "
         f"Regions: {num_regions} -> Merged: {len(unique_roots)}"
